@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PublicizerRuntimeStrategies>Unsafe;IgnoresAccessChecksTo</PublicizerRuntimeStrategies>
+    <RootNamespace>SE1.PhotoModeVoxels</RootNamespace>
+    <NoWarn>$(NoWarn);MSB3277;CS0436</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="../LodMath.cs" />
+    <PackageReference Include="Lib.Harmony" Version="2.4.2" />
+    <PackageReference Include="Krafs.Publicizer" Version="2.3.0" PrivateAssets="all" />
+    <Publicize Include="Sandbox.Game;VRage.Game;VRage.Render;VRage.Render11" IncludeCompilerGeneratedMembers="false" />
+    <GameDll Include="Sandbox.Game;VRage;VRage.Game;VRage.Library;VRage.Math;VRage.NativeWrapper;VRage.Render;VRage.Render11" />
+    <Reference Include="@(GameDll)">
+      <HintPath>$(Bin64)/%(Identity).dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+</Project>
