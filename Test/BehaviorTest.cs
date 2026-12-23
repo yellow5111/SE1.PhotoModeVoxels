@@ -29,14 +29,20 @@ namespace SE1.PhotoModeVoxels
             }
         }
 
-        internal static bool Run(MethodInfo dropCells)
+        internal static void PrepareRenderer()
         {
             typeof(MyVRage).GetProperty("Platform").SetValue(null, DispatchProxy.Create<IVRagePlatform, Stub>());
             MyRender11.ViewportResolution = new Vector2I(3840, 2160);
+        }
+
+        internal static bool Run(MethodInfo dropCells)
+        {
+            PrepareRenderer();
             bool ranges = Check("only Photo Mode ranges change", RangesChange());
             bool rings = Check("every spot stays covered by one cell while ranges and camera change", RingsStayComplete());
             bool cells = Check("only planet cells behind the horizon are dropped, only in Photo Mode, only for the camera", CellsAreDropped(dropCells));
-            return ranges && rings && cells;
+            bool sizes = Check("no asteroid is too far away for its cell size", AsteroidsStayVisible());
+            return ranges && rings && cells && sizes;
         }
 
         private static bool Check(string name, bool ok)
@@ -96,6 +102,31 @@ namespace SE1.PhotoModeVoxels
                 }
             }
             return true;
+        }
+
+        // The renderer hides a cell that covers less than about 4 x 4 pixels, even if its neighbors are visible too.
+        private static bool AsteroidsStayVisible()
+        {
+            const double fov = 105.10773;
+            MatrixD projection = MatrixD.CreatePerspectiveFieldOfView(MathHelper.ToRadians(fov), 16.0 / 9, 0.05, 20000);
+            MyRender11.Environment.Matrices.Projection = projection;
+            MyVoxelClipmap clipmap = Clipmap(4096, "Default", 3);
+            Update(clipmap, fov);
+            bool ok = true;
+            for (int lod = 0; lod < 5; lod++)
+            {
+                var actor = Empty<MyActor>();
+                actor.VolumeExtent = 32 << lod;
+                var cell = Empty<MyVoxelCellComponent>();
+                cell.Owner = actor;
+                double hidden = 100;
+                while (!cell.CheckDistanceCulling((float)(hidden * hidden)))
+                    hidden += 100;
+                double needed = lod < 4 ? clipmap.Ranges[lod] : 30000;
+                ok &= needed < hidden;
+                Console.WriteLine($"      LOD {lod} cells are hidden from {hidden} m, the plugin uses them up to {needed} m");
+            }
+            return ok;
         }
 
         private static bool CellsAreDropped(MethodInfo dropCells)

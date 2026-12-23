@@ -13,14 +13,21 @@ namespace SE1.PhotoModeVoxels
     internal static class PlanetTest
     {
         private const double Radius = 60000, MinRadius = Radius * 0.99, MaxRadius = Radius * 1.12;
-        private const int StorageSize = 262144, Lods = 14;
+        internal const int StorageSize = 262144, Lods = 14;
 
         private static ushort[][] s_faces;
         private static int s_resolution;
 
-        internal static bool Run(string folder)
+        internal static ushort[][] Faces => s_faces;
+
+        internal static void Load(string folder)
         {
             s_faces = Enumerable.Range(0, 6).Select(face => ReadPng(Path.Combine(folder, MyCubemapHelpers.GetNameForFace(face) + ".png"))).ToArray();
+        }
+
+        internal static bool Run(string folder)
+        {
+            Load(folder);
 
             Console.WriteLine($"\nEarthLike planet, 120 km. In view: 4K at 70 degrees, looking along the ground. Hidden cells are checked in every direction.");
             Console.WriteLine($"{"camera",-34}{"above valley",13}{"High",8}{"Photo Mode",12}{"plugin",8}{"hidden, all round",19}{"visible but hidden",20}");
@@ -113,7 +120,7 @@ namespace SE1.PhotoModeVoxels
                 yield return Vector3D.Normalize(up + (side * Math.Cos(i * Math.PI / 6) + other * Math.Sin(i * Math.PI / 6)) * (meters / Radius));
         }
 
-        private static double Height(Vector3D position)
+        internal static double Height(Vector3D position)
         {
             Vector3 local = position;
             MyCubemapHelpers.CalculateSampleTexcoord(ref local, out int face, out Vector2 uv);

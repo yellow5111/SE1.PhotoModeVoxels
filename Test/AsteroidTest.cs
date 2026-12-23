@@ -36,13 +36,18 @@ namespace SE1.PhotoModeVoxels
             return false;
         }
 
+        internal static readonly string[] Names = { "Asteroid512-001", "Asteroid512-004", "Asteroid512-009", "Asteroid256-010" };
+
+        // Material names need the game's definitions, and the shape does not depend on them.
+        internal static void SkipMaterialNames()
+        {
+            new Harmony("LodTest").Patch(AccessTools.Method(typeof(MyOctreeStorage), "ReadMaterialTable"), prefix: new HarmonyMethod(typeof(AsteroidTest), nameof(SkipMaterials)));
+        }
+
         internal static bool Run(string folder)
         {
-            // Material names need the game's definitions, and the shape does not depend on them.
-            new Harmony("LodTest").Patch(AccessTools.Method(typeof(MyOctreeStorage), "ReadMaterialTable"),
-                prefix: new HarmonyMethod(typeof(AsteroidTest), nameof(SkipMaterials)));
-
-            string[] names = { "Asteroid512-001", "Asteroid512-004", "Asteroid512-009", "Asteroid256-010" };
+            SkipMaterialNames();
+            string[] names = Names;
             const int fourK = 2160;
             double lod1 = 2 * RangeTest.PixelsPerRadian(70, fourK);
             var asteroids = new List<(Vector3I Size, Mesh[] Meshes)>();

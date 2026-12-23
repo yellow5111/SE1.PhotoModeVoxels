@@ -5,7 +5,7 @@ using System.Runtime.Loader;
 
 namespace SE1.PhotoModeVoxels
 {
-    // Usage: LodTest <game folder> <path to libVRageNative.so on Linux, or - on Windows> <plugin dll>
+    // Usage: LodTest <game folder> <path to libVRageNative.so on Linux, or - on Windows> <plugin dll> [part of a flight name, to fly only]
     internal static class Program
     {
         private static int Main(string[] args)
@@ -24,7 +24,11 @@ namespace SE1.PhotoModeVoxels
                 init(Path.Combine(bin64, "VRage.Native.dll"), Path.Combine(AppContext.BaseDirectory, "VRage.Native.sidecar.so"));
             }
 
+            if (args.Length > 3)
+                return FlightTest.Run(Path.GetFullPath(args[2]), Path.Combine(args[0], "Content"), args[3]) ? 0 : 1;
+
             bool passed = PatchTest.Run(Path.GetFullPath(args[2]), Path.Combine(args[0], "Content"));
+            passed &= MeshIndexTest.Run(System.Reflection.Assembly.LoadFrom(Path.GetFullPath(args[2])).GetType("SE1.PhotoModeVoxels.VoxelPatches"));
             passed &= RangeTest.Run();
             passed &= AsteroidTest.Run(Path.Combine(args[0], "Content", "VoxelMaps"));
             passed &= PlanetTest.Run(Path.Combine(args[0], "Content", "Data", "PlanetDataFiles", "EarthLike"));
