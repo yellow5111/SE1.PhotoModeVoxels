@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -51,6 +52,7 @@ namespace SE1.PhotoModeVoxels
             Assembly plugin = Assembly.LoadFrom(pluginPath);
             Type patches = plugin.GetType("SE1.PhotoModeVoxels.VoxelPatches");
             FieldInfo enabled = patches.GetField("Enabled", BindingFlags.Static | BindingFlags.NonPublic);
+            int plantsPerTriangle = (int)patches.GetField("PlantsPerTriangle", BindingFlags.Static | BindingFlags.NonPublic).GetRawConstantValue();
             s_moving = patches.GetMethod("IsMoving", BindingFlags.Static | BindingFlags.NonPublic).CreateDelegate<Func<MyVoxelClipmap, bool>>();
             var harmony = new Harmony("FlightTest");
             MethodInfo apply = patches.GetMethod("Apply", BindingFlags.Static | BindingFlags.NonPublic);
@@ -97,6 +99,7 @@ namespace SE1.PhotoModeVoxels
                 foreach (var mode in modes.Where(_ => name.Contains(filter)))
                 {
                     enabled.SetValue(null, mode.Plugin);
+                    Memory.Start(mode.Plugin, plantsPerTriangle);
                     MyVoxelClipmapSettings.SetSettingsForGroup("Default", MyVoxelClipmapSettingsPresets.NormalSettings[mode.Quality]);
                     MyVoxelClipmapSettings.SetSettingsForGroup("Planet", MyVoxelClipmapSettingsPresets.PlanetSettings[mode.Quality]);
                     var waiting = asteroids ? field.ToList() : new List<(VRage.Game.Voxels.IMyStorage, Vector3D)>();
@@ -121,6 +124,8 @@ namespace SE1.PhotoModeVoxels
                     foreach (Body body in bodies)
                         body.Clipmap.m_lastPosition = null;
                     Fly(precalc, bodies, 300, _ => path(seconds), Arrive, true);
+                    Memory.Report(!asteroids);
+                    ok &= Memory.Ok;
                     var loaded = bodies.SelectMany((b, i) => b.Clipmap.Rings.SelectMany(r => r.Cells.Where(c => c.Value.Cell?.Visible == true).Select(c => (Key: (i, r.Lod, c.Key), ((Cell)c.Value.Cell).Indices)))).ToDictionary(c => c.Key, c => c.Indices);
                     int missing = bodies.Count - loaded.Keys.Select(k => k.Item1).Distinct().Count();
                     if (missing > 0)
@@ -161,9 +166,18 @@ namespace SE1.PhotoModeVoxels
             int burst = 0, slow = 0, quiet = 0;
             double worst = 0, catchUp = 0, busySince = 0;
             var clock = Stopwatch.StartNew();
+            double nextGrass = 0;
             for (double now = 0; now < seconds; now = clock.Elapsed.TotalSeconds)
             {
                 Vector3D camera = path(now);
+                Memory.FreeFaded();
+                if (now >= nextGrass)
+                {
+                    Memory.CountGrass(bodies.SelectMany(b => b.Clipmap.Rings.SelectMany(ring => ring.Cells.Values).Select(c => c.Cell as Cell)
+                        .Where(c => c?.Visible == true && c.Lod <= 4)
+                        .Select(c => (c.Lod, GrassDistance(c, camera - b.Position), c.Data.Box.HalfExtents * (1 << c.Lod), c.Data.Areas))));
+                    nextGrass = now + 1;
+                }
                 arrive(camera);
                 Parallel.RunCallbacks();
                 precalc.UpdateAfterSimulation();
@@ -198,6 +212,9 @@ namespace SE1.PhotoModeVoxels
             return (s_requests, burst, s_triangles, s_deletes, worst, slow, catchUp);
         }
 
+        private static double GrassDistance(Cell cell, Vector3D camera) =>
+            new BoundingBoxD(cell.Offset + (Vector3D)cell.Data.Box.Min * (1 << cell.Lod), cell.Offset + (Vector3D)cell.Data.Box.Max * (1 << cell.Lod)).Distance(camera);
+
         private static void StepStart(out long __state) => __state = Stopwatch.GetTimestamp();
 
         private static void StepEnd(MethodBase __originalMethod, long __state)
@@ -228,7 +245,11 @@ namespace SE1.PhotoModeVoxels
             public event VisibilityChange CellChange { add { } remove { } }
             public event ActionRef<MatrixD> Move { add { } remove { } }
             public IMyVoxelActorCell CreateCell(Vector3D offset, int lod, bool notify) => new Cell { Offset = offset, Lod = lod };
-            public void DeleteCell(IMyVoxelActorCell cell, bool notify) => Interlocked.Increment(ref s_deletes);
+            public void DeleteCell(IMyVoxelActorCell cell, bool notify)
+            {
+                Interlocked.Increment(ref s_deletes);
+                Memory.FreeLater(((Cell)cell).Data.MeshBytes);
+            }
             public void BeginBatch(MyVoxelActorTransitionMode? mode) => IsBatching = true;
             public void EndBatch(bool justLoaded) => IsBatching = false;
         }
@@ -238,25 +259,61 @@ namespace SE1.PhotoModeVoxels
             public Vector3D Offset { get; set; }
             public int Lod { get; set; }
             public bool Visible { get; private set; }
-            internal int Indices;
+            internal int Indices => Data.Indices;
+            internal CellData Data = new CellData();
             public void UpdateMesh(ref MyVoxelRenderCellData data, ref IMyVoxelUpdateBatch batch)
             {
                 s_uploads++;
-                Indices = data.IndexCount;
+                Memory.FreeLater(Data.MeshBytes);
+                Data = CellData.Take(ref data);
+                Memory.Add(Data.MeshBytes);
                 s_triangles += data.IndexCount / 3;
             }
             public void SetVisible(bool visible, bool notify) => Visible = visible;
         }
 
+        private sealed class CellData
+        {
+            internal int Indices, Vertices;
+            internal readonly List<float> Areas = new List<float>();
+            internal BoundingBox Box = BoundingBox.CreateInvalid();
+            internal long MeshBytes => Vertices * 24L + Indices * 2L;
+
+            // The cell gets its data through a number, because the game copies the struct in between.
+            private static readonly ConcurrentDictionary<int, CellData> Waiting = new ConcurrentDictionary<int, CellData>();
+            private static int s_id;
+
+            internal int Store()
+            {
+                int id = Interlocked.Increment(ref s_id);
+                Waiting[id] = this;
+                return id;
+            }
+
+            internal static CellData Take(ref MyVoxelRenderCellData data) =>
+                data.Parts != null && Waiting.TryRemove(data.Parts[0].StartIndex, out CellData cell) ? cell : new CellData();
+        }
+
         private sealed class Processors : IMyVoxelRenderDataProcessorProvider, IMyVoxelRenderDataProcessor
         {
-            private int _indices;
-            public IMyVoxelRenderDataProcessor GetRenderDataProcessor(int vertexCount, int indexCount, int partsCount) => new Processors { _indices = indexCount };
-            public unsafe void AddPart(MyList<MyVertexFormatVoxelSingleData> vertices, ushort* indices, int indicesCount, MyVoxelMaterialTriple material) { }
+            private readonly CellData _cell = new CellData();
+            public IMyVoxelRenderDataProcessor GetRenderDataProcessor(int vertexCount, int indexCount, int partsCount) => new Processors();
+            public unsafe void AddPart(MyList<MyVertexFormatVoxelSingleData> vertices, ushort* indices, int indicesCount, MyVoxelMaterialTriple material)
+            {
+                _cell.Vertices += vertices.Count;
+                _cell.Indices += indicesCount;
+                foreach (MyVertexFormatVoxelSingleData vertex in vertices)
+                    _cell.Box.Include(vertex.Position);
+                for (int i = 0; i < indicesCount; i += 3)
+                {
+                    Vector3 a = vertices[indices[i]].Position, b = vertices[indices[i + 1]].Position, c = vertices[indices[i + 2]].Position;
+                    _cell.Areas.Add(Vector3.Cross(b - a, c - a).Length() / 2);
+                }
+            }
             public void GetDataAndDispose(ref MyVoxelRenderCellData data)
             {
-                data.Parts = new MyVoxelMeshPartIndex[1];
-                data.IndexCount = _indices;
+                data.Parts = new[] { new MyVoxelMeshPartIndex { StartIndex = _cell.Store() } };
+                data.IndexCount = _cell.Indices;
             }
         }
 

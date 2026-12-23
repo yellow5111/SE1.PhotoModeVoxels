@@ -10,6 +10,7 @@ using Sandbox.Game.World;
 using VRage.FileSystem;
 using VRage.Input;
 using VRage.Render.Scene;
+using VRage.Render11.Common;
 using VRage.Render11.Culling;
 using VRage.Render11.GeometryStage.Geometry;
 using VRage.Render11.GeometryStage.Voxel;
@@ -20,10 +21,10 @@ using VRageRender;
 namespace SE1.PhotoModeVoxels
 {
     // Ctrl+Alt+B measures the current view with the plugin on, off and on again.
-    // Ctrl+Alt+F records a flight with the plugin on, Ctrl+Alt+G one with it off.
+    // Ctrl+Alt+F records a flight. Either key stops a running measurement.
     internal static class Bench
     {
-        private const double ViewSeconds = 10, FlightSeconds = 60, CountingSeconds = 1, QuietSeconds = 5, MaxSettleSeconds = 600, LongFrame = 100;
+        private const double ViewSeconds = 10, FlightSeconds = 60, CountingSeconds = 1, QuietSeconds = 5, MaxSettleSeconds = 60, LongFrame = 100;
 
         private enum Step { Idle, Settle, Time, Count }
 
@@ -43,6 +44,7 @@ namespace SE1.PhotoModeVoxels
         private static bool s_flight;
         private static int s_run, s_view, s_countedFrames, s_meshed, s_asteroids, s_planets, s_seenAsteroids, s_seenPlanets, s_emptyAsteroids, s_seenEmptyAsteroids, s_collections;
         private static long s_stepStart, s_timeStart, s_lastFrame, s_lastBusy;
+        private static long s_lastMessage, s_lastMemory;
         private static double s_settleSeconds;
         private static string s_folder;
 
@@ -71,8 +73,16 @@ namespace SE1.PhotoModeVoxels
         {
             if (MySession.Static == null)
             {
-                s_step = Step.Idle;
-                VoxelPatches.Enabled = true;
+                Stop();
+                return;
+            }
+
+            bool command = MyInput.Static.IsAnyCtrlKeyPressed() && MyInput.Static.IsAnyAltKeyPressed();
+            bool view = command && MyInput.Static.IsNewKeyPressed(MyKeys.B), flight = command && MyInput.Static.IsNewKeyPressed(MyKeys.F);
+            if (s_step != Step.Idle && (view || flight))
+            {
+                Stop();
+                Notify("Measurement stopped. The plugin is on.");
                 return;
             }
 
@@ -80,23 +90,18 @@ namespace SE1.PhotoModeVoxels
             switch (s_step)
             {
                 case Step.Idle:
-                    if (!MyInput.Static.IsAnyCtrlKeyPressed() || !MyInput.Static.IsAnyAltKeyPressed())
-                        break;
-                    if (MyInput.Static.IsNewKeyPressed(MyKeys.B))
+                    if (view)
                         Start(false, true, false, true);
-                    else if (MyInput.Static.IsNewKeyPressed(MyKeys.F))
+                    else if (flight)
                         Start(true, true);
-                    else if (MyInput.Static.IsNewKeyPressed(MyKeys.G))
-                        Start(true, false);
                     break;
                 case Step.Settle:
+                    Progress($"Loading terrain, {MaxSettleSeconds - elapsed:F0} s at most. Do not move.");
                     // While a frame hangs, no clipmap reports work, so a recent frame is needed too.
                     bool quiet = elapsed > QuietSeconds && Seconds(Interlocked.Read(ref s_lastBusy)) > QuietSeconds && Seconds(Interlocked.Read(ref s_lastFrame)) < 0.1;
                     if (quiet || elapsed > MaxSettleSeconds)
                     {
                         s_settleSeconds = elapsed;
-                        if (s_flight)
-                            Notify($"Fly now, {FlightSeconds} seconds.");
                         lock (FrameTimes)
                         {
                             FrameTimes.Clear();
@@ -108,6 +113,7 @@ namespace SE1.PhotoModeVoxels
                     }
                     break;
                 case Step.Time:
+                    Progress(s_flight ? $"Fly now, {FlightSeconds - elapsed:F0} s left." : $"Measuring, {ViewSeconds - elapsed:F0} s left. Do not move.");
                     if (s_timed)
                     {
                         Array.Clear(Counts, 0, Counts.Length);
@@ -129,10 +135,26 @@ namespace SE1.PhotoModeVoxels
             }
         }
 
+        private static void Stop()
+        {
+            s_step = Step.Idle;
+            VoxelPatches.Enabled = true;
+        }
+
+        private static void Progress(string text)
+        {
+            if (Seconds(s_lastMessage) < 1)
+                return;
+            s_lastMessage = Stopwatch.GetTimestamp();
+            Show($"{Name()}, plugin {(s_runs[s_run] ? "on" : "off")}. {text} Ctrl+Alt+{(s_flight ? "F" : "B")} stops.", 1100);
+        }
+
         private static void Start(bool flight, params bool[] runs)
         {
             s_view++;
             s_run = 0;
+            s_folder = s_folder ?? Path.Combine(MyFileSystem.UserDataPath, "PhotoModeVoxels", DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+            Directory.CreateDirectory(s_folder);
             s_flight = flight;
             s_runs = runs;
             StartRun();
@@ -141,7 +163,7 @@ namespace SE1.PhotoModeVoxels
         private static void StartRun()
         {
             VoxelPatches.Enabled = s_runs[s_run];
-            Notify($"{Name()}, plugin {(s_runs[s_run] ? "on" : "off")}. Waiting until all terrain is loaded. Do not move.");
+            Plugin.Log($"{Name()}, plugin {(s_runs[s_run] ? "on" : "off")}");
             Begin(Step.Settle);
         }
 
@@ -160,8 +182,6 @@ namespace SE1.PhotoModeVoxels
 
         private static void Write()
         {
-            s_folder ??= Path.Combine(MyFileSystem.UserDataPath, "PhotoModeVoxels", DateTime.Now.ToString("yyyyMMdd-HHmmss"));
-            Directory.CreateDirectory(s_folder);
             string file = Path.Combine(s_folder, "results.csv"), longFile = Path.Combine(s_folder, "long-frames.csv");
             if (!File.Exists(file))
             {
@@ -201,8 +221,11 @@ namespace SE1.PhotoModeVoxels
         private static void Notify(string text)
         {
             Plugin.Log(text);
-            Sandbox.Game.Gui.MyHud.Notifications?.Add(new Sandbox.Game.Gui.MyHudNotificationDebug(text, 5000, level: Sandbox.Game.Gui.MyNotificationLevel.Normal));
+            Show(text, 5000);
         }
+
+        private static void Show(string text, int milliseconds) =>
+                Sandbox.Game.Gui.MyHud.Notifications?.Add(new Sandbox.Game.Gui.MyHudNotificationDebug(text, milliseconds, level: Sandbox.Game.Gui.MyNotificationLevel.Normal));
 
         private static void Presented()
         {
@@ -211,6 +234,11 @@ namespace SE1.PhotoModeVoxels
             if (ms > LongFrame)
                 Interlocked.Exchange(ref s_lastBusy, now);
             int collections = GC.CollectionCount(0);
+            if (s_step != Step.Idle && Seconds(s_lastMemory) >= 1)
+            {
+                s_lastMemory = now;
+                WriteMemory();
+            }
             if (s_step == Step.Time)
                 lock (FrameTimes)
                 {
@@ -237,6 +265,27 @@ namespace SE1.PhotoModeVoxels
             s_asteroids = s_planets = s_emptyAsteroids = 0;
             Interlocked.Exchange(ref s_lastFrame, now);
         }
+
+        // Grass is what the renderer counts itself. Used can be higher, because other plugins may keep their own copies.
+        private static void WriteMemory()
+        {
+            string file = Path.Combine(s_folder, "memory.csv");
+            if (!File.Exists(file))
+                File.WriteAllText(file, "view,run,plugin,step,time,video_used_mb,video_budget_mb,video_outside_card_mb,vertex_mb,grass_in_use_mb,grass_cells,terrain_mb,terrain_cells,ram_mb\n");
+            object[] video = VoxelPatches.VideoMemory();
+            var row = new List<object>
+            {
+                s_view, s_run + 1, VoxelPatches.Enabled ? "on" : "off", s_step, DateTime.Now.ToString("HH:mm:ss"),
+                Megabytes(video[0]), Megabytes(video[1]), Megabytes(video[2]),
+                Megabytes(MyManagers.Buffers.m_vertexBuffers.MemorySystem.GetTotalMemory()),
+                Megabytes(VoxelPatches.GrassBytes(MyManagers.FoliageManager)), MyManagers.FoliageManager.m_activeComponents.Count,
+                Megabytes(MyMeshes.MeshBufferAllocator.m_memoryTracker.GetTotalMemory()), MyMeshes.MeshVoxelInfo.Count,
+                Megabytes(Process.GetCurrentProcess().PrivateMemorySize64),
+            };
+            File.AppendAllText(file, string.Join(",", row) + "\n");
+        }
+
+        private static long Megabytes(object bytes) => Convert.ToInt64(bytes) >> 20;
 
         private static void PartStarts(out long __state) => __state = Stopwatch.GetTimestamp();
 

@@ -27,7 +27,7 @@
   <ItemGroup>
     <PackageReference Include="Lib.Harmony" Version="2.4.2" ExcludeAssets="runtime" />
     <PackageReference Include="Krafs.Publicizer" Version="2.3.0" PrivateAssets="all" />
-    <Publicize Include="VRage.Game;VRage.Render11" IncludeCompilerGeneratedMembers="false" />
+    <Publicize Include="VRage.Game;VRage.Library;VRage.Render11" IncludeCompilerGeneratedMembers="false" />
   </ItemGroup>
 
   <ItemGroup>

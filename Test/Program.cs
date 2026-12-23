@@ -29,6 +29,7 @@ namespace SE1.PhotoModeVoxels
 
             bool passed = PatchTest.Run(Path.GetFullPath(args[2]), Path.Combine(args[0], "Content"));
             passed &= MeshIndexTest.Run(System.Reflection.Assembly.LoadFrom(Path.GetFullPath(args[2])).GetType("SE1.PhotoModeVoxels.VoxelPatches"));
+            passed &= MemoryTest.Run(System.Reflection.Assembly.LoadFrom(Path.GetFullPath(args[2])).GetType("SE1.PhotoModeVoxels.VoxelPatches"), Path.Combine(args[0], "Content"));
             passed &= RangeTest.Run();
             passed &= AsteroidTest.Run(Path.Combine(args[0], "Content", "VoxelMaps"));
             passed &= PlanetTest.Run(Path.Combine(args[0], "Content", "Data", "PlanetDataFiles", "EarthLike"));

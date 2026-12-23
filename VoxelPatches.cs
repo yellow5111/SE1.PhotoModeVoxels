@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -10,9 +11,15 @@ using HarmonyLib;
 using Sandbox.Game.Entities;
 using VRage;
 using VRage.Collections;
+using VRage.Render;
 using VRage.Render.Scene;
+using VRage.Render11.Common;
 using VRage.Render11.Culling;
+using VRage.Render11.GeometryStage.Geometry;
 using VRage.Render11.GeometryStage.Voxel;
+using VRage.Render11.Resources;
+using VRage.Render11.Scene;
+using VRage.Render11.Scene.Components;
 using VRage.Voxels.Clipmap;
 using VRageMath;
 using VRageRender;
@@ -24,7 +31,14 @@ namespace SE1.PhotoModeVoxels
     {
         private const int PhotoMode = 3;
 
-        private const double UploadMilliseconds = 3;
+        private const double UploadMilliseconds = 3, FreeMilliseconds = 3;
+
+        // MAX_FOLIAGE_PER_TRIANGLE in the game's Foliage.hlsli.
+        internal const int PlantsPerTriangle = 24;
+
+        // The share of the game's video memory that grass may use in Photo Mode, and its size when that is unknown.
+        private const double GrassShare = 0.1;
+        private const ulong UnknownVideoMemory = 8UL << 30;
 
         internal static volatile bool Enabled = true;
 
@@ -32,7 +46,10 @@ namespace SE1.PhotoModeVoxels
             new ConditionalWeakTable<MyVoxelClipmap, Task<List<IMyVoxelActorCell>>>();
         private static readonly FieldInfo LodMeshComparer = ComparerField<MyLodMesh, LodMeshId>();
         private static readonly FieldInfo VoxelPartComparer = ComparerField<MyMeshPart, VoxelPartId>();
-        private static long s_uploadFrame, s_uploadStart;
+        private static long s_uploadFrame, s_uploadStart, s_freeFrame, s_freeStart, s_grassCheck;
+        private static float s_grassDistance;
+        private static long s_grassLeft = long.MaxValue, s_grassRefused;
+        private static readonly HashSet<MyFoliageComponent> WaitingForGrass = new HashSet<MyFoliageComponent>();
         private static bool s_meshesIndexed;
 
         [ThreadStatic] private static List<IMyVoxelActorCell> s_removed;
@@ -56,6 +73,12 @@ namespace SE1.PhotoModeVoxels
                 transpiler: new HarmonyMethod(typeof(VoxelPatches), nameof(LimitUploads)));
             harmony.Patch(Target(typeof(MyRenderVoxelActor), nameof(MyRenderVoxelActor.UpdateQueued)),
                 prefix: new HarmonyMethod(typeof(VoxelPatches), nameof(IndexMeshes)));
+            harmony.Patch(Target(typeof(MyAlphaTransition), nameof(MyAlphaTransition.Update)),
+                transpiler: new HarmonyMethod(typeof(VoxelPatches), nameof(LimitFrees)));
+            harmony.Patch(Target(typeof(MyFoliageComponent), nameof(MyFoliageComponent.FillStreams)),
+                transpiler: new HarmonyMethod(typeof(VoxelPatches), nameof(LimitGrassBuffers)));
+            harmony.Patch(Target(typeof(MyFoliageManager), nameof(MyFoliageManager.OnUpdate)),
+                postfix: new HarmonyMethod(typeof(VoxelPatches), nameof(LimitGrassDistance)));
             harmony.Patch(Target(typeof(MyGeometryRendererOld), nameof(MyGeometryRendererOld.ProcessCullProxies)),
                 prefix: new HarmonyMethod(typeof(VoxelPatches), nameof(DropCellsBehindPlanet)));
         }
@@ -77,6 +100,8 @@ namespace SE1.PhotoModeVoxels
             var byIndex = new MeshComparer();
             SetComparer(MyMeshes.LodMeshIndex, LodMeshComparer, Enabled ? byIndex : (object)MyLodMesh.Comparer);
             SetComparer(MyMeshes.VoxelPartIndex, VoxelPartComparer, Enabled ? byIndex : (object)MyMeshPart.Comparer);
+            if (MyManagers.FoliageManager?.m_activeComponents != null)
+                MyManagers.FoliageManager.Reset();
         }
 
         private static FieldInfo ComparerField<TKey, TValue>()
@@ -220,20 +245,155 @@ namespace SE1.PhotoModeVoxels
         // and the old terrain stays until the whole queue is done.
         private static bool NextUpload(MyConcurrentQueue<MyVoxelClipmap.CellRenderUpdate> queue, out MyVoxelClipmap.CellRenderUpdate update, MyVoxelClipmap clipmap)
         {
-            if (Enabled && !clipmap.IsUnloaded && IsPhotoMode(clipmap))
+            if (Enabled && !clipmap.IsUnloaded && IsPhotoMode(clipmap)
+                && !HasTime(ref s_uploadFrame, ref s_uploadStart, UploadMilliseconds))
             {
-                if (s_uploadFrame != MyCommon.FrameCounter)
-                {
-                    s_uploadFrame = MyCommon.FrameCounter;
-                    s_uploadStart = Stopwatch.GetTimestamp();
-                }
-                else if ((Stopwatch.GetTimestamp() - s_uploadStart) * 1000.0 / Stopwatch.Frequency > UploadMilliseconds)
-                {
-                    update = default;
-                    return false;
-                }
+                update = default;
+                return false;
             }
             return queue.TryDequeue(out update);
+        }
+
+        private static bool HasTime(ref long frame, ref long start, double milliseconds)
+        {
+            if (frame != MyCommon.FrameCounter)
+            {
+                frame = MyCommon.FrameCounter;
+                start = Stopwatch.GetTimestamp();
+            }
+            return (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency <= milliseconds;
+        }
+
+        private static IEnumerable<CodeInstruction> LimitFrees(IEnumerable<CodeInstruction> code)
+        {
+            MethodInfo complete = Target(typeof(MyAlphaTransition), nameof(MyAlphaTransition.CompleteAndRemove));
+            List<CodeInstruction> result = code.ToList();
+            foreach (CodeInstruction call in result.Where(i => i.Calls(complete)))
+                call.operand = AccessTools.Method(typeof(VoxelPatches), nameof(CompleteInTime));
+            return result;
+        }
+
+        // Thousands of old cells finish fading in the same frame. The game frees them all at once.
+        private static void CompleteInTime(ref MyAlphaTransition.ProxyInfo info, int index)
+        {
+            if (Enabled && info.TransitionTime < 0 && info.Proxy is MyVoxelCellComponent
+                && !HasTime(ref s_freeFrame, ref s_freeStart, FreeMilliseconds))
+            {
+                info.Proxy.SetAlpha(MyAlphaMode.DitherOut, 0);
+                info.Current = (short)~info.TransitionTime;
+                return;
+            }
+            MyAlphaTransition.CompleteAndRemove(ref info, index);
+        }
+
+        private static IEnumerable<CodeInstruction> LimitGrassBuffers(IEnumerable<CodeInstruction> code)
+        {
+            MethodInfo allocate = Target(typeof(MyFoliageStream), nameof(MyFoliageStream.AllocateStreamOutBuffer));
+            List<CodeInstruction> result = code.ToList();
+            CodeInstruction call = result.Single(i => i.Calls(allocate));
+            result.Insert(result.IndexOf(call), new CodeInstruction(OpCodes.Ldarg_0));
+            call.opcode = OpCodes.Call;
+            call.operand = AccessTools.Method(typeof(VoxelPatches), nameof(AllocateGrass));
+            return result;
+        }
+
+        // The game sizes grass buffers by the area of the cell, but its shader puts at most 24 plants on a triangle.
+        // Photo Mode has grass on large distant cells, and their buffers of up to 64 MB stay almost empty.
+        private static void AllocateGrass(MyFoliageStream stream, MyFoliageComponent component)
+        {
+            if (Enabled)
+            {
+                int material = component.m_streams.First(s => s.Value == stream).Key;
+                stream.m_allocationSize = Math.Min(stream.m_allocationSize,
+                    MostPlants(component.Owner.GetRenderable().GetModel(), material));
+                long bytes = MathHelper.GetNearestBiggerPowerOfTwo(stream.m_allocationSize) * 16L;
+                if (bytes > s_grassLeft)
+                {
+                    // Tried again within a second, when farther grass has made room.
+                    s_grassRefused += bytes;
+                    WaitingForGrass.Add(component);
+                    stream.m_allocationSize = 0;
+                }
+                else
+                    s_grassLeft -= bytes;
+            }
+            stream.AllocateStreamOutBuffer();
+        }
+
+        // Photo Mode has cells with grass up to 7.8 km away, High only up to 1.5 km. The farthest grass goes first.
+        private static void LimitGrassDistance(MyFoliageManager __instance)
+        {
+            float setting = MyRender11.Settings.User.GrassDrawDistance;
+            if (!Enabled || (int)MyRender11.Settings.User.VoxelQuality != PhotoMode || s_grassDistance == 0)
+            {
+                // Photo Mode starts with the distance that High reaches and grows from there.
+                s_grassDistance = MyVoxelClipmapSettingsPresets.PlanetSettings[PhotoMode - 1].LodRanges[4];
+                s_grassLeft = long.MaxValue;
+                return;
+            }
+
+            if (Stopwatch.GetTimestamp() - s_grassCheck > Stopwatch.Frequency)
+            {
+                s_grassCheck = Stopwatch.GetTimestamp();
+                ulong budgetOfGame = VideoMemory()[1] is ulong known && known > 0 ? known : UnknownVideoMemory;
+                long budget = (long)(budgetOfGame * GrassShare);
+                long wanted = GrassBytes(__instance) + s_grassRefused;
+                float distance = LodMath.GrassDistance(s_grassDistance, setting, wanted, budget);
+                if (wanted > budget)
+                    foreach (MyFoliageComponent grass in __instance.m_activeComponents.ToList())
+                        if (grass.Owner.WorldAabb.Distance(MyRender11.Environment.Matrices.CameraPosition) > distance)
+                            grass.Dispose();
+                foreach (MyFoliageComponent grass in WaitingForGrass)
+                    grass.RefreshStreams();
+                WaitingForGrass.Clear();
+                s_grassRefused = 0;
+                s_grassDistance = distance;
+                s_grassLeft = budget - GrassBytes(__instance);
+                FreeIdleGrass(__instance.FoliagePool, s_grassLeft);
+            }
+
+            if (s_grassDistance < setting)
+            {
+                __instance.GrassDistanceSqr = s_grassDistance * s_grassDistance;
+                __instance.GrassDistanceCachedSqr = __instance.GrassDistanceSqr * 1.2f * 1.2f;
+            }
+        }
+
+        // The counters of the pool are 32 bits wide and overflow at 2 GB.
+        internal static long GrassBytes(MyFoliageManager manager) =>
+            manager.m_activeComponents.Sum(c => c.m_streams.Values.Sum(s => (long)(s.Stream?.ByteSize ?? 0)));
+
+        // The game keeps every grass buffer it no longer uses.
+        private static void FreeIdleGrass(MyConcurrentBucketPool<IVertexBuffer> pool, long allowed)
+        {
+            long idle = pool.m_instances.Values.Sum(stack => stack.Sum(b => (long)b.ByteSize));
+            foreach (ConcurrentStack<IVertexBuffer> stack in pool.m_instances.Values)
+                while (idle > allowed && stack.TryPop(out IVertexBuffer buffer))
+                {
+                    idle -= buffer.ByteSize;
+                    pool.m_allocator.Dispose(buffer);
+                }
+        }
+
+        // Used and budget on the card, then used and budget outside it. Empty or 0 if the system does not tell.
+        internal static object[] VideoMemory()
+        {
+            var memory = new object[4];
+            object render = MyVRage.Platform.Render;
+            AccessTools.Method(render.GetType(), "TryGetVideoMemoryUsage")?.Invoke(render, memory);
+            return memory;
+        }
+
+        internal static int MostPlants(MeshId mesh, int material)
+        {
+            int triangles = 0;
+            for (int i = 0; i < MyMeshes.GetLodMesh(mesh, 0).Info.PartsNum; i++)
+            {
+                MyVoxelPartInfo1 part = MyMeshes.GetVoxelPart(mesh, i).Info;
+                if (part.MaterialTriple.I0 == material || part.MaterialTriple.I1 == material || part.MaterialTriple.I2 == material)
+                    triangles += part.IndexCount / 3;
+            }
+            return triangles * PlantsPerTriangle;
         }
 
         // Photo Mode gives asteroids a LOD 0 range of 128 km. The clipmap handles changed ranges like camera

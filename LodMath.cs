@@ -23,6 +23,17 @@ namespace SE1.PhotoModeVoxels
                 ranges[lod] = Math.Min(lod1 << lod, vanilla[lod]);
         }
 
+        // How far away grass is drawn, once per second. The memory grows at most with the square of the distance,
+        // so a step back lands at 90 % of the budget or above the point where the distance grows again.
+        internal static float GrassDistance(float current, float setting, long used, long budget)
+        {
+            if (used > budget)
+                current *= (float)Math.Max(0.5, 0.95 * Math.Sqrt((double)budget / used));
+            else if (used > 0 && used < budget * 0.55)
+                current *= 1.1f;
+            return Math.Min(current, setting);
+        }
+
         internal static double PixelsPerRadian(in MatrixD viewProjection, int screenHeight)
         {
             return new Vector3D(viewProjection.M12, viewProjection.M22, viewProjection.M32).Length() * screenHeight / 2;
